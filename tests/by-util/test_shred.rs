@@ -795,3 +795,59 @@ fn test_remove_reports_truncate_failure() {
     );
     assert!(at.file_exists("notes.txt"));
 }
+
+#[test]
+#[cfg(unix)]
+fn test_shred_char_device_is_not_a_file() {
+    new_ucmd!()
+        .args(&["-n", "1", "-s", "4", "/dev/null"])
+        .fails_with_code(1)
+        .stderr_only("shred: /dev/null: Not a file\n");
+}
+
+/// Attach a raw image, shred the block device, and check the image changed.
+#[test]
+#[cfg(target_os = "macos")]
+fn test_shred_block_device_image() {
+    use std::process::Command;
+
+    struct Eject(String);
+    impl Drop for Eject {
+        fn drop(&mut self) {
+            let _ = Command::new("diskutil").args(["eject", &self.0]).status();
+        }
+    }
+
+    let (at, mut ucmd) = at_and_ucmd!();
+    let image = at.plus("disk.img");
+    std::fs::write(&image, vec![0x11; 65536]).unwrap();
+
+    let attached = Command::new("diskutil")
+        .args(["image", "attach", "--noMount"])
+        .arg(&image)
+        .output();
+    let Ok(attached) = attached else {
+        return;
+    };
+    if !attached.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&attached.stdout);
+    let Some(device) = text.split_whitespace().next() else {
+        return;
+    };
+    let _eject = Eject(device.to_string());
+    assert!(
+        device.starts_with("/dev/disk") && !device.starts_with("/dev/disk0"),
+        "refusing unexpected device {device}"
+    );
+
+    ucmd.args(&["-n", "1", "-v", device])
+        .succeeds()
+        .stderr_contains("pass 1/1");
+
+    drop(_eject);
+    let after = std::fs::read(&image).unwrap();
+    assert_eq!(after.len(), 65536);
+    assert!(after.iter().any(|byte| *byte != 0x11));
+}

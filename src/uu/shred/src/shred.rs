@@ -624,18 +624,122 @@ fn is_fifo(_metadata: &fs::Metadata) -> bool {
     false
 }
 
-/// A character or block device, which shred does not overwrite yet.
+/// A character device has no finite length (`/dev/zero` would never end).
+/// Block devices are overwritten; their length is read from the device.
 #[cfg(unix)]
 fn is_special_file(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::FileTypeExt;
-    let file_type = metadata.file_type();
-    file_type.is_char_device() || file_type.is_block_device()
+    metadata.file_type().is_char_device()
+}
+
+#[cfg(unix)]
+fn is_block_device(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    metadata.file_type().is_block_device()
 }
 
 /// Anything but a regular file: `std` cannot tell the kinds apart here.
 #[cfg(not(unix))]
 fn is_special_file(metadata: &fs::Metadata) -> bool {
     !metadata.is_file()
+}
+
+#[cfg(not(unix))]
+fn is_block_device(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+/// Bytes to overwrite. A regular file uses its length. A block device often
+/// reports length 0 from `stat`, so the length is the device size.
+fn wipe_length(metadata: &fs::Metadata, file: &mut File) -> io::Result<u64> {
+    let len = metadata.len();
+    if len != 0 || !is_block_device(metadata) {
+        return Ok(len);
+    }
+
+    // Linux block devices report their size from a seek to the end.
+    // macOS reports 0, and the size comes from the disk ioctls below.
+    let end = file.seek(SeekFrom::End(0))?;
+    file.rewind()?;
+    if end > 0 {
+        return Ok(end);
+    }
+    #[cfg(unix)]
+    {
+        block_device_bytes(file)
+    }
+    #[cfg(not(unix))]
+    Ok(0)
+}
+
+#[cfg(unix)]
+fn block_device_bytes(file: &File) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+
+    let mut bytes: u64 = 0;
+    let rc = read_device_bytes(file.as_raw_fd(), &mut bytes);
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "block device reported no size",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_device_bytes(fd: libc::c_int, bytes: &mut u64) -> libc::c_int {
+    // BLKGETSIZE64 = _IOR(0x12, 114, size_t). The request includes sizeof(size_t).
+    let request: libc::Ioctl = if cfg!(target_pointer_width = "64") {
+        0x8008_1272u32 as libc::Ioctl
+    } else {
+        0x8004_1272u32 as libc::Ioctl
+    };
+    // SAFETY: `fd` is a live file and `bytes` is a valid u64 for this call.
+    unsafe { libc::ioctl(fd, request, bytes) }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn read_device_bytes(fd: libc::c_int, bytes: &mut u64) -> libc::c_int {
+    // DKIOCGETBLOCKSIZE and DKIOCGETBLOCKCOUNT from <sys/disk.h>.
+    let mut block_size: u32 = 0;
+    let mut block_count: u64 = 0;
+    // SAFETY: `fd` is a live file and both outputs live for this call.
+    let size_rc = unsafe { libc::ioctl(fd, 0x4004_6418u64 as libc::c_ulong, &mut block_size) };
+    if size_rc < 0 {
+        return size_rc;
+    }
+    let count_rc = unsafe { libc::ioctl(fd, 0x4008_6419u64 as libc::c_ulong, &mut block_count) };
+    if count_rc < 0 {
+        return count_rc;
+    }
+    *bytes = (block_size as u64).saturating_mul(block_count);
+    0
+}
+
+#[cfg(target_os = "freebsd")]
+fn read_device_bytes(fd: libc::c_int, bytes: &mut u64) -> libc::c_int {
+    // DIOCGMEDIASIZE = _IOR('d', 129, off_t).
+    // SAFETY: `fd` is a live file and `bytes` is a valid u64 for this call.
+    unsafe { libc::ioctl(fd, 0x4008_6481u64 as libc::c_ulong, bytes) }
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+    )),
+))]
+fn read_device_bytes(_fd: libc::c_int, bytes: &mut u64) -> libc::c_int {
+    *bytes = 0;
+    0
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -756,10 +860,25 @@ fn wipe_file(
             .map_err_context(|| translate!("shred-failed-to-set-permissions"))?;
     }
 
+    let mut file = OpenOptions::new()
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err_context(
+            || translate_text!("shred-failed-to-open-for-writing", "file" => display_path.maybe_quote()),
+        )?;
+
+    let file_size = match size {
+        Some(size) => size,
+        None => wipe_length(&metadata, &mut file).map_err_context(
+            || translate_text!("shred-cannot-get-size", "file" => display_path.maybe_quote()),
+        )?,
+    };
+
     // Fill up our pass sequence
     let mut pass_sequence = Vec::new();
-    if metadata.len() != 0 {
-        // Only add passes if the file is non-empty
+    if file_size != 0 {
+        // Only add passes if there are bytes to overwrite.
 
         if n_passes <= 3 {
             // Only random passes if n_passes <= 3
@@ -782,18 +901,9 @@ fn wipe_file(
     }
 
     let total_passes = pass_sequence.len();
-    let mut file = OpenOptions::new()
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .map_err_context(
-            || translate_text!("shred-failed-to-open-for-writing", "file" => display_path.maybe_quote()),
-        )?;
-
-    let size = match size {
-        Some(size) => size,
-        None => metadata.len(),
-    };
+    // The help text says non-regular files are not rounded up to a block.
+    // Rounding up would write past the end of a device.
+    let exact = exact || is_block_device(&metadata);
 
     for (i, pass_type) in pass_sequence.into_iter().enumerate() {
         if verbose {
@@ -805,7 +915,15 @@ fn wipe_file(
             );
         }
         // size is an optional argument for exactly how many bytes we want to shred
-        do_pass(&mut file, &pass_type, exact, random_source, size).map_err_context(
+        do_pass(
+            &mut file,
+            &pass_type,
+            exact,
+            random_source,
+            file_size,
+            is_block_device(&metadata),
+        )
+        .map_err_context(
             || translate_text!("shred-file-write-pass-failed", "file" => display_path.maybe_quote()),
         )?;
     }
@@ -849,6 +967,7 @@ fn do_pass(
     exact: bool,
     random_source: Option<&RefCell<File>>,
     file_size: u64,
+    device: bool,
 ) -> Result<(), io::Error> {
     // We might be at the end of the file due to a previous iteration, so rewind.
     file.rewind()?;
@@ -866,9 +985,29 @@ fn do_pass(
     let block = writer.bytes_for_pass(bytes_left as usize)?;
     file.write_all(block)?;
 
-    file.sync_data()?;
+    // A block device may not implement the sync ioctl. The bytes are already written.
+    if let Err(err) = file.sync_data()
+        && (!device || !sync_unsupported(&err))
+    {
+        return Err(err);
+    }
 
     Ok(())
+}
+
+fn sync_unsupported(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTTY | libc::EINVAL | libc::ENOSYS)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 /// Repeatedly renames the file with strings of decreasing length (most likely all 0s)

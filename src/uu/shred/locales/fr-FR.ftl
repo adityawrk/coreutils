@@ -43,6 +43,7 @@ shred-invalid-file-size = taille de fichier invalide : {$size}
 shred-failed-to-open-for-writing-not-a-directory = {$file} : impossible d'ouvrir en écriture : N'est pas un répertoire
 shred-failed-to-open-for-writing-is-a-directory = {$file} : impossible d'ouvrir en écriture : Est un répertoire
 shred-not-a-file = {$file} : N'est pas un fichier
+shred-cannot-get-size = {$file} : impossible d'obtenir la taille
 shred-invalid-file-type = {$file} : type de fichier invalide
 
 # Texte d'aide des options
